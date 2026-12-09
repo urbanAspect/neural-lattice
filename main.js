@@ -26,8 +26,15 @@ let dirty = true;       // geometry needs rebuilding
 // ---------------------------------------------------------------- renderer
 const canvas = document.getElementById('scene');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance' });
-const RATIO = Math.min(devicePixelRatio, 1.25); // one resolution, always
-renderer.setPixelRatio(RATIO);
+// Two resolutions. STILL: the screen's native pixels (devicePixelRatio, up to 3x, at most ~4K
+// pixels in total), refined with jittered samples until it is perfectly sharp. MOVING: starts at
+// native too, but steps down while frames come too slowly, so turning stays smooth on weak GPUs.
+const MAX_PIXELS = 3840 * 2160;
+const LOOK_RATIO = 1.25;       // the ratio the line brightness was tuned at
+let fullRatio = 1;             // still-image resolution, set in resize()
+let moveRatio = 1;             // resolution while moving, adapts to frame time
+let moveCeil = Infinity;       // lowest ratio that proved too slow (never climb back to it)
+let ratio = 0;                 // what the buffers are allocated at right now
 renderer.setClearColor(0x05070a, 1);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 0.9;
@@ -51,9 +58,10 @@ const TURN = THREE.MathUtils.degToRad(115);
 controls.minAzimuthAngle = FRONT - TURN;
 controls.maxAzimuthAngle = FRONT + TURN;
 
-// Progressive refinement (as in Sketchfab / path tracers), all at ONE resolution:
-// while moving, one plain sample per frame; once still, the same view is re-rendered with a
-// sub-pixel camera shift and averaged in, so edges smooth out step by step. Then drawing stops.
+// Progressive refinement (as in Sketchfab / path tracers):
+// while moving, one plain sample per frame at the moving resolution; once still, switch to native
+// resolution and re-render the same view with a sub-pixel camera shift, averaged in, so edges
+// smooth out step by step. Then drawing stops.
 // Bloom + tone mapping run on the averaged image, so the glow never pulses.
 const MAX_SAMPLES = 24;
 const rtOpts = { type: THREE.HalfFloatType, depthBuffer: true };
@@ -86,7 +94,6 @@ class AccumulatedPass extends Pass {
   }
 }
 const post = new EffectComposer(renderer, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType }));
-post.setPixelRatio(RATIO);
 post.addPass(new AccumulatedPass());
 post.addPass(new UnrealBloomPass(new THREE.Vector2(1, 1), 0.38, 0.55, 0.3));
 post.addPass(new OutputPass());
@@ -177,7 +184,7 @@ nGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(maxNeur
 nGeo.setAttribute('alpha', new THREE.BufferAttribute(new Float32Array(maxNeurons), 1));
 const neurons = new THREE.Points(nGeo, new THREE.ShaderMaterial({
   transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-  uniforms: { ...depthUniforms, uSize: { value: 1 }, uRatio: { value: RATIO } },
+  uniforms: { ...depthUniforms, uSize: { value: 1 }, uRatio: { value: 1 } },
   vertexShader: `attribute float alpha; uniform float uSize; uniform float uRatio; varying float vA; varying float vD;
     void main(){
       vec4 mv = modelViewMatrix * vec4(position, 1.);
@@ -199,12 +206,15 @@ const neurons = new THREE.Points(nGeo, new THREE.ShaderMaterial({
 scene.add(neurons);
 
 // Connections: each one is two segments (A→mid→B) so the middle fades — soft, not wiry.
+// WebGL lines are always 1 device pixel wide, so at a higher ratio they cover less of the screen;
+// setRatio() scales the gain with the ratio to keep the same look at every resolution.
+const LINE_GAIN = 0.085;
 const cGeo = new THREE.BufferGeometry();
 cGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(maxConn * 4 * 3), 3));
 cGeo.setAttribute('alpha', new THREE.BufferAttribute(new Float32Array(maxConn * 4), 1));
 const connections = new THREE.LineSegments(cGeo, new THREE.ShaderMaterial({
   transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
-  uniforms: { ...depthUniforms, uGain: { value: 0.085 } },
+  uniforms: { ...depthUniforms, uGain: { value: LINE_GAIN } },
   vertexShader: `attribute float alpha; varying float vA; varying float vD;
     void main(){ vec4 mv = modelViewMatrix * vec4(position,1.); vD = -mv.z; vA = alpha; gl_Position = projectionMatrix * mv; }`,
   fragmentShader: `${depthChunk} uniform float uGain; varying float vA; varying float vD;
@@ -577,12 +587,48 @@ canvas.addEventListener('pointerdown', () => document.getElementById('hint').cla
 updateUI();
 
 // ---------------------------------------------------------------- loop
+// (Re)allocate every buffer at ratio r. Point size and line gain follow, so the look stays the same.
+function setRatio(r, force = false) {
+  if (!force && Math.abs(r - ratio) < 1e-3) return;
+  ratio = r;
+  const w = innerWidth; const h = innerHeight;
+  renderer.setPixelRatio(r);
+  const bw = Math.floor(w * r); const bh = Math.floor(h * r);
+  sceneRT.setSize(bw, bh); accA.setSize(bw, bh); accB.setSize(bw, bh);
+  post.setSize(w, h);
+  post.setPixelRatio(r);
+  neurons.material.uniforms.uRatio.value = r;
+  connections.material.uniforms.uGain.value = LINE_GAIN * r / LOOK_RATIO;
+  samples = 0;
+  settle = 6;                // skip the timing of the first frames after a realloc
+}
+
+// Moving-frame timing: below ~45 fps step the moving resolution down; at a steady 60 fps try one
+// step up, but never back to a ratio that was already too slow (no ping-pong).
+const MIN_MOVE_RATIO = 0.6;
+let frameMs = 16.7; let settle = 0; let sinceChange = 0;
+function adaptMoveRatio(dtRaw) {
+  if (dtRaw > 0.1) return;   // tab was hidden or the loop slept
+  if (settle > 0) { settle--; return; }
+  frameMs += (dtRaw * 1000 - frameMs) * 0.15;
+  sinceChange++;
+  if (frameMs > 22 && moveRatio > MIN_MOVE_RATIO && sinceChange > 8) {
+    moveCeil = Math.min(moveCeil, moveRatio);
+    moveRatio = Math.max(MIN_MOVE_RATIO, moveRatio * 0.8);
+    sinceChange = 0; frameMs = 16.7;
+  } else if (frameMs < 17.5 && sinceChange > 45) {
+    const up = Math.min(fullRatio, moveRatio * 1.2);
+    if (up > moveRatio + 1e-3 && up < moveCeil - 1e-3) { moveRatio = up; frameMs = 16.7; }
+    sinceChange = 0;
+  }
+}
+
 function resize() {
   const w = innerWidth; const h = innerHeight;
   renderer.setSize(w, h, false);
-  const bw = Math.floor(w * RATIO); const bh = Math.floor(h * RATIO);
-  sceneRT.setSize(bw, bh); accA.setSize(bw, bh); accB.setSize(bw, bh);
-  post.setSize(w, h);
+  fullRatio = Math.max(0.5, Math.min(devicePixelRatio || 1, 3, Math.sqrt(MAX_PIXELS / (w * h))));
+  moveRatio = ratio === 0 ? fullRatio : Math.min(moveRatio, fullRatio);   // first call: try native
+  setRatio(fullRatio, true);
   camera.aspect = w / h;
   camera.updateProjectionMatrix();
   if (typeof layers !== 'undefined') layout();
@@ -596,7 +642,8 @@ const clock = new THREE.Clock();
 let framesDrawn = 0;
 function frame() {
   document.body.dataset.frames = ++framesDrawn; // cheap debug counter
-  const dt = Math.min(clock.getDelta(), 0.05);
+  const dtRaw = clock.getDelta();
+  const dt = Math.min(dtRaw, 0.05);
   const k = 1 - Math.exp(-dt * 5.5);
   const animating = step(dt);
   dirty ||= animating;
@@ -623,12 +670,16 @@ function frame() {
 
   const moving = animating || camMoved || fitDist !== null;
   if (moving) {
-    renderSample(0);           // plain view, full resolution
-    samples = 1;               // that frame is sample 0 of the next still image
+    adaptMoveRatio(dtRaw);
+    setRatio(moveRatio);
+    renderSample(0);           // plain view at the moving resolution
+    // at native resolution this frame doubles as sample 0 of the still image
+    samples = ratio === fullRatio ? 1 : 0;
     requestAnimationFrame(frame);
     return;
   }
-  // still: add one jittered sample per frame until converged, then stop drawing
+  // still: back to native resolution, add one jittered sample per frame until converged, then stop
+  setRatio(fullRatio);
   renderSample(samples);
   samples++;
   if (samples < MAX_SAMPLES) requestAnimationFrame(frame);
