@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Neural Lattice</title>
+  <meta name="description" content="A dense neural network you can turn in your hands: every layer a glass plane of neurons, every weight a line of light.">
+  <meta property="og:title" content="Neural Lattice">
+  <meta property="og:description" content="A dense neural network in 3D. Add layers, turn it, count the connections.">
+  <meta property="og:image" content="docs/preview.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    { "imports": { "three": "./vendor/three/three.module.js", "three/addons/": "./vendor/three/addons/" } }
+  </script>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+
+  <div class="dock" id="dock">
+    <span class="dock-title">Dense network</span>
+    <span class="dock-sep"></span>
+    <span class="dock-label">Hidden layers</span>
+    <button class="step" id="minus" aria-label="Remove layer">−</button>
+    <span class="value" id="count">3</span>
+    <button class="step" id="plus" aria-label="Add layer">+</button>
+  </div>
+
+  <div class="caption" id="caption"></div>
+  <div class="hint" id="hint">drag to turn</div>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>
